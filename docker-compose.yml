@@ -1,0 +1,15 @@
+services:
+  bot:
+    build: .
+    container_name: telegram-voice-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      # Кэш моделей faster-whisper / Hugging Face / CTranslate2 (первый запуск скачает модель)
+      - whisper-cache:/root/.cache
+    # Для отладки логов
+    tty: true
+
+volumes:
+  whisper-cache:
