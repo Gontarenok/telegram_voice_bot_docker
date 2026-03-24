@@ -29,5 +29,11 @@ class Settings(BaseSettings):
     # Microsoft Edge TTS (бесплатно, нужен выход в интернет)
     edge_tts_voice: str = "ru-RU-DmitryNeural"
 
+    # Диалог: сколько последних пар user+assistant держать в памяти (на чат)
+    context_max_turns: int = 10
+
+    # Ограничение длины ответа модели (токены выхода)
+    openrouter_max_output_tokens: int = 1024
+
 
 settings = Settings()

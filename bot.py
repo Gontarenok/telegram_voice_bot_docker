@@ -5,7 +5,14 @@ from pathlib import Path
 
 import edge_tts
 from aiogram import Bot, Dispatcher, F
-from aiogram.types import ContentType, FSInputFile, Message
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    ContentType,
+    FSInputFile,
+    KeyboardButton,
+    Message,
+    ReplyKeyboardMarkup,
+)
 from aiogram.utils.chat_action import ChatActionSender
 from openai import APIStatusError, AsyncOpenAI
 
@@ -23,12 +30,19 @@ VOICE_DIR = Path("voice")
 AUDIO_DIR = Path("audio")
 
 SYSTEM_PROMPT = (
-    "You are a helpful Telegram voice assistant. "
-    "The user's message is a transcript of what they said in a voice message; "
-    "detect their language and reply in the same language. "
+    "You are a helpful Telegram voice assistant in a multi-turn conversation. "
+    "Each user message is a transcript of their latest voice message. "
+    "Use earlier messages in the thread when the user refers to them or continues the topic. "
+    "Detect their language and reply in the same language. "
     "Be concise (a few sentences, suitable for a short voice reply). "
     "Output only what the user should hear—no meta phrases like 'You said', no quotes around the reply."
 )
+
+BTN_NEW_DIALOG = "🔄 Новый диалог"
+
+# История диалогов в RAM: chat_id -> [{role, content}, ...] (только user/assistant)
+_histories: dict[int, list[dict[str, str]]] = {}
+_history_lock = asyncio.Lock()
 
 MAX_TTS_CHARS = 4000
 # Лимит текста в одном сообщении Telegram (с запасом)
@@ -61,6 +75,18 @@ llm = AsyncOpenAI(
         "X-Title": settings.openrouter_app_name,
     },
 )
+
+
+def main_menu_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=BTN_NEW_DIALOG)]],
+        resize_keyboard=True,
+    )
+
+
+async def clear_chat_context(chat_id: int) -> None:
+    async with _history_lock:
+        _histories.pop(chat_id, None)
 
 
 def _flatten_message_text(content: object) -> str:
@@ -116,15 +142,33 @@ async def transcribe_voice_file(path: Path) -> str:
     return await asyncio.to_thread(_run)
 
 
-async def chat_answer(transcript: str) -> str:
+async def chat_answer(transcript: str, chat_id: int) -> str:
+    async with _history_lock:
+        prior = [dict(m) for m in _histories.get(chat_id, [])]
+
+    messages: list[dict[str, str]] = (
+        [{"role": "system", "content": SYSTEM_PROMPT}]
+        + prior
+        + [{"role": "user", "content": transcript}]
+    )
+
     completion = await llm.chat.completions.create(
         model=settings.openrouter_model,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": transcript},
-        ],
+        messages=messages,
+        max_tokens=settings.openrouter_max_output_tokens,
     )
-    return _flatten_message_text(completion.choices[0].message.content)
+    answer = _flatten_message_text(completion.choices[0].message.content)
+
+    if answer:
+        async with _history_lock:
+            h = _histories.setdefault(chat_id, [])
+            h.append({"role": "user", "content": transcript})
+            h.append({"role": "assistant", "content": answer})
+            cap = settings.context_max_turns * 2
+            if len(h) > cap:
+                _histories[chat_id] = h[-cap:]
+
+    return answer
 
 
 async def _ffmpeg_mp3_to_opus_ogg(mp3: Path, ogg_path: Path) -> None:
@@ -174,6 +218,34 @@ def _safe_unlink(path: Path) -> None:
         log.debug("could not remove %s: %s", path, e)
 
 
+@dp.message(CommandStart())
+async def cmd_start(message: Message) -> None:
+    await message.answer(
+        "Привет! Отправьте голосовое — я распознаю речь, отвечу текстом и голосом. "
+        "Помню последние реплики диалога в этом чате. "
+        f"Кнопка «{BTN_NEW_DIALOG}» или команда /reset очищают память разговора.",
+        reply_markup=main_menu_kb(),
+    )
+
+
+async def reset_user_context(message: Message) -> None:
+    await clear_chat_context(message.chat.id)
+    await message.answer(
+        "Контекст диалога сброшен. Следующее голосовое начнётся без учёта старых реплик.",
+        reply_markup=main_menu_kb(),
+    )
+
+
+@dp.message(Command("reset"))
+async def cmd_reset(message: Message) -> None:
+    await reset_user_context(message)
+
+
+@dp.message(F.text == BTN_NEW_DIALOG)
+async def btn_new_dialog(message: Message) -> None:
+    await reset_user_context(message)
+
+
 @dp.message(F.content_type == ContentType.VOICE)
 async def handle_voice(message: Message, bot: Bot) -> None:
     ensure_dirs()
@@ -200,7 +272,7 @@ async def handle_voice(message: Message, bot: Bot) -> None:
             parse_mode="HTML",
         )
 
-        answer_text = await chat_answer(transcript)
+        answer_text = await chat_answer(transcript, message.chat.id)
         if not answer_text:
             await message.answer(
                 "Не удалось сформировать ответ. Попробуйте переформулировать вопрос."
